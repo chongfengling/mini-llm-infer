@@ -1,0 +1,34 @@
+# Build artifacts
+build/
+cmake-build-*/
+*.o
+*.so
+*.a
+*.cu.o
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Model artifacts
+models/
+artifacts/
+profile_results/
+*.safetensors
+*.bin
+*.pt
+*.onnx
+
+# Nsight / profiling
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+
+# Editor
+.idea/
+.vscode/
