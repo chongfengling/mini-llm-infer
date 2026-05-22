@@ -44,13 +44,13 @@ class TransformerConfig:
         rms_norm_eps: epsilon used by RMSNorm.
     """
 
-    vocab_size: int
-    hidden_size: int
-    intermediate_size: int
-    num_hidden_layers: int
-    num_attention_heads: int
-    num_key_value_heads: int
-    max_position_embeddings: int
+    vocab_size: int = 32
+    hidden_size: int = 64
+    intermediate_size: int = 128
+    num_hidden_layers: int = 2
+    num_attention_heads: int = 4
+    num_key_value_heads: int = 4
+    max_position_embeddings: int = 64
     rope_theta: float = 10000.0
     rms_norm_eps: float = 1e-6
 
@@ -68,60 +68,121 @@ class TokenEmbedding(nn.Module):
         Convert discrete token ids into continuous hidden vectors.
 
     Parameters:
-        embedding_table: [V, D]
+        embedding.weight: Tensor [V, D]
+            Learnable lookup table where row t is the vector for token id t.
 
     Forward input:
         input_ids: LongTensor [B, S]
-            Token ids produced by a tokenizer.
+            Token ids produced by a tokenizer. Valid values are in [0, V).
 
     Forward output:
         token_embeds: Tensor [B, S, D]
             Dense vector representation for every token.
+
+    Math:
+        token_embeds[b, s, :] = embedding.weight[input_ids[b, s]]
     """
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
-        # Example real implementation:
-        # self.embedding = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.embedding = nn.Embedding(config.vocab_size, config.hidden_size)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("TokenEmbedding is a structural skeleton.")
+        return self.embedding(input_ids)
 
 
-class PositionEmbedding(nn.Module):
-    """Learned absolute position embedding.
+def _build_sinusoidal_table(
+    max_position_embeddings: int,
+    hidden_size: int,
+    *,
+    device: torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Build the original Transformer sinusoidal position table.
+
+    Args:
+        max_position_embeddings: Number of positions to precompute.
+        hidden_size: D, positional vector width.
+        device: Optional device for the returned tensor.
+        dtype: Optional dtype for the returned tensor.
+
+    Returns:
+        Tensor [max_position_embeddings, hidden_size].
+    """
+
+    if max_position_embeddings <= 0:
+        raise ValueError("max_position_embeddings must be positive")
+    if hidden_size <= 0:
+        raise ValueError("hidden_size must be positive")
+
+    compute_dtype = torch.float32
+    positions = torch.arange(
+        max_position_embeddings,
+        device=device,
+        dtype=compute_dtype,
+    ).unsqueeze(1)
+    even_dims = torch.arange(0, hidden_size, 2, device=device, dtype=compute_dtype)
+    div_term = torch.pow(10000.0, even_dims / hidden_size)
+
+    table = torch.zeros(max_position_embeddings, hidden_size, device=device, dtype=compute_dtype)
+    table[:, 0::2] = torch.sin(positions / div_term)
+    table[:, 1::2] = torch.cos(positions / div_term[: table[:, 1::2].shape[1]])
+    return table.to(dtype=dtype)
+
+
+class SinusoidalPositionEncoding(nn.Module):
+    """Sinusoidal positional encoding used by the original Transformer.
 
     Role:
-        Add explicit position information to token embeddings.
+        Add deterministic absolute position information to token embeddings.
+        This is the position encoding from "Attention Is All You Need", not a
+        learned embedding table.
 
-    Parameters:
-        position_table: [max_position_embeddings, D]
+    Buffers:
+        position_encoding: Tensor [max_position_embeddings, D]
+            Fixed sinusoidal table. It is not learned by gradient descent.
+
+    Formula:
+        PE[pos, 2i]     = sin(pos / 10000^(2i / D))
+        PE[pos, 2i + 1] = cos(pos / 10000^(2i / D))
+
+        pos = token position
+        i   = hidden dimension pair index
+        D   = hidden size
 
     Forward input:
         token_embeds: Tensor [B, S, D]
             Output from TokenEmbedding.
-        position_ids: LongTensor [B, S] or [S]
-            Position index for each token.
+        position_ids: LongTensor [S] or [B, S]
+            Position index for each token. Valid values are in
+            [0, max_position_embeddings).
 
     Forward output:
         hidden_states: Tensor [B, S, D]
-            token_embeds + position_embeds.
+            token_embeds + position_encoding[position_ids].
 
     Note:
-        Modern LLaMA/Qwen-style models commonly use RoPE instead of learned
-        absolute position embedding. In that case, this module may be omitted,
-        and position information is injected inside attention through Q/K.
+        A 1-D position_ids tensor [S] is broadcast across the batch. A 2-D
+        position_ids tensor [B, S] can give each batch item its own positions.
+        Modern LLaMA/Qwen-style decoder-only models commonly use RoPE instead,
+        where position information is injected inside attention through Q/K.
     """
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
-        # Example real implementation:
-        # self.embedding = nn.Embedding(config.max_position_embeddings, config.hidden_size)
+        self.register_buffer(
+            "position_encoding",
+            _build_sinusoidal_table(config.max_position_embeddings, config.hidden_size),
+            persistent=False,
+        )
 
     def forward(self, token_embeds: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("PositionEmbedding is a structural skeleton.")
+        position_ids = position_ids.to(device=self.position_encoding.device, dtype=torch.long)
+        position_embeds = self.position_encoding[position_ids]
+        position_embeds = position_embeds.to(device=token_embeds.device, dtype=token_embeds.dtype)
+        return token_embeds + position_embeds
 
 
 class RMSNorm(nn.Module):
@@ -442,7 +503,7 @@ class DecoderOnlyTransformer(nn.Module):
     Main structure:
         input_ids
           -> TokenEmbedding
-          -> optional PositionEmbedding, or RoPE inside attention
+          -> optional SinusoidalPositionEncoding, or RoPE inside attention
           -> DecoderBlock x L
           -> Final RMSNorm
           -> LMHead
@@ -488,7 +549,7 @@ class DecoderOnlyTransformer(nn.Module):
         super().__init__()
         self.config = config
         self.token_embedding = TokenEmbedding(config)
-        self.position_embedding = PositionEmbedding(config)
+        self.position_encoding = SinusoidalPositionEncoding(config)
         self.layers = nn.ModuleList([DecoderBlock(config) for _ in range(config.num_hidden_layers)])
         self.final_norm = RMSNorm(config)
         self.lm_head = LMHead(config)

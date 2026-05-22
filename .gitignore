@@ -32,3 +32,6 @@ profile_results/
 # Editor
 .idea/
 .vscode/
+python/mini_llm_infer/reference/__init__.py
+python/mini_llm_infer/reference/tiny_transformer.py
+tests/python/test_tiny_transformer.py
