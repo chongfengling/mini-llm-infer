@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 F = torch.nn.functional
 
 from mini_llm_infer.reference.transformer import (
+    RMSNorm,
     SinusoidalPositionEncoding,
     TokenEmbedding,
     TransformerConfig,
@@ -43,6 +44,17 @@ def expected_sinusoidal(position_ids: torch.Tensor, hidden_size: int) -> torch.T
     table[:, 0::2] = torch.sin(angles)
     table[:, 1::2] = torch.cos(angles[:, : table[:, 1::2].shape[1]])
     return F.embedding(position_ids, table)
+
+
+def expected_rms_norm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    hidden_states_fp32 = hidden_states.to(dtype=torch.float32)
+    variance = hidden_states_fp32.pow(2).mean(dim=-1, keepdim=True)
+    normalized = hidden_states_fp32 * torch.rsqrt(variance + eps)
+    return normalized.to(dtype=hidden_states.dtype) * weight
 
 
 def test_transformer_config_head_dim() -> None:
@@ -86,6 +98,43 @@ def test_token_embedding_backpropagates_to_selected_rows() -> None:
     expected_grad[2] = 1.0
     assert embedding.embedding.weight.grad is not None
     torch.testing.assert_close(embedding.embedding.weight.grad, expected_grad, rtol=0, atol=0)
+
+
+def test_rms_norm_matches_reference_formula_and_scales_channels() -> None:
+    config = make_config(hidden_size=4, num_attention_heads=2)
+    rms_norm = RMSNorm(config)
+    hidden_states = torch.tensor(
+        [[[1.0, -2.0, 3.0, -4.0], [0.25, -0.5, 1.0, -2.0]]],
+        dtype=torch.float32,
+    )
+    with torch.no_grad():
+        rms_norm.weight.copy_(torch.tensor([0.5, 1.0, 1.5, 2.0]))
+
+    normalized_states = rms_norm(hidden_states)
+    expected = expected_rms_norm(hidden_states, rms_norm.weight, config.rms_norm_eps)
+
+    assert normalized_states.shape == hidden_states.shape
+    torch.testing.assert_close(normalized_states, expected, rtol=1e-6, atol=1e-7)
+
+
+def test_rms_norm_accumulates_statistics_in_float32_for_half_precision() -> None:
+    config = make_config(hidden_size=4, num_attention_heads=2)
+    rms_norm = RMSNorm(config).to(dtype=torch.float16)
+    hidden_states = torch.tensor(
+        [[[256.0, -256.0, 128.0, -128.0], [512.0, -256.0, 64.0, -32.0]]],
+        dtype=torch.float16,
+    )
+    with torch.no_grad():
+        rms_norm.weight.copy_(torch.tensor([1.0, 0.5, 2.0, -1.0], dtype=torch.float16))
+
+    naive_variance = hidden_states.pow(2).mean(dim=-1, keepdim=True)
+    normalized_states = rms_norm(hidden_states)
+    expected = expected_rms_norm(hidden_states, rms_norm.weight, config.rms_norm_eps)
+
+    assert torch.isinf(naive_variance).any()
+    assert normalized_states.dtype == torch.float16
+    assert torch.isfinite(normalized_states).all()
+    torch.testing.assert_close(normalized_states, expected, rtol=0, atol=0)
 
 
 def test_sinusoidal_position_encoding_matches_formula_for_batched_ids() -> None:

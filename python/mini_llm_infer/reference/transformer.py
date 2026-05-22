@@ -186,21 +186,37 @@ class SinusoidalPositionEncoding(nn.Module):
 
 
 class RMSNorm(nn.Module):
-    """RMSNorm / normalization layer.
+    """Root-mean-square normalization.
 
     Role:
-        Normalize hidden states to stabilize training and inference.
+        Normalize each token vector by its root mean square before applying a
+        learned per-channel scale. RMSNorm does not subtract the mean, so it is
+        cheaper than LayerNorm and matches the normalization commonly used by
+        decoder-only LLMs.
 
     Parameters:
-        weight: [D]
+        weight: Tensor [D]
+            Learnable scale applied after normalization.
+
+    Formula:
+        rms = sqrt(mean(hidden_states ** 2, dim=-1, keepdim=True) + eps)
+        normalized_states = hidden_states / rms * weight
 
     Forward input:
         hidden_states: Tensor [B, S, D]
+            Hidden states for B batch items, S tokens, and hidden size D.
 
     Forward output:
         normalized_states: Tensor [B, S, D]
+            RMS-normalized hidden states with the same shape as the input.
 
-    Note:
+    Numerical behavior:
+        The RMS statistic is accumulated in float32 and then cast back to the
+        input dtype before applying ``weight``. This avoids fp16/bfloat16
+        overflow and keeps this reference aligned with typical LLM RMSNorm
+        kernels.
+
+    Pre-Norm usage:
         Decoder-only LLMs usually use Pre-Norm:
             x = x + Attention(RMSNorm(x))
             x = x + MLP(RMSNorm(x))
@@ -209,11 +225,14 @@ class RMSNorm(nn.Module):
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
-        # Example real implementation:
-        # self.weight = nn.Parameter(torch.ones(config.hidden_size))
+        self.weight = nn.Parameter(torch.ones(config.hidden_size))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("RMSNorm is a structural skeleton.")
+        input_dtype = hidden_states.dtype
+        hidden_states_fp32 = hidden_states.to(dtype=torch.float32)
+        variance = hidden_states_fp32.pow(2).mean(dim=-1, keepdim=True)  # [B, S, 1]
+        normalized_states = hidden_states_fp32 * torch.rsqrt(variance + self.config.rms_norm_eps)
+        return normalized_states.to(dtype=input_dtype) * self.weight
 
 
 class QKVProjection(nn.Module):
