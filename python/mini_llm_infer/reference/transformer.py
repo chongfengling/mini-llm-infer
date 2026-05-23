@@ -316,7 +316,8 @@ class RotaryPositionEmbedding(nn.Module):
 
     Role:
         Inject relative position information into attention without adding a
-        separate position embedding tensor to hidden states.
+        separate position embedding tensor to hidden states. RoPE rotates each
+        even/odd feature pair in Q and K by a position-dependent angle.
 
     Forward input:
         query: Tensor [B, H, S, Dh]
@@ -327,13 +328,58 @@ class RotaryPositionEmbedding(nn.Module):
         query: Tensor [B, H, S, Dh]
         key: Tensor [B, Hkv, S, Dh]
 
+    Formula:
+        inv_freq[i] = 1 / rope_theta ** (2i / Dh)
+        angle[pos, i] = position_ids[pos] * inv_freq[i]
+
+        out[..., 2i]     = x[..., 2i] * cos(angle) - x[..., 2i + 1] * sin(angle)
+        out[..., 2i + 1] = x[..., 2i] * sin(angle) + x[..., 2i + 1] * cos(angle)
+
     Note:
-        RoPE is applied to Q/K, not V.
+        RoPE is applied to Q/K, not V. Dh must be even.
     """
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
+
+    def _build_cos_sin(
+        self,
+        position_ids: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        positions = position_ids.to(device=device, dtype=torch.float32)
+        inv_freq = 1.0 / (
+            self.config.rope_theta
+            ** (
+                torch.arange(0, self.config.head_dim, 2, device=device, dtype=torch.float32)
+                / self.config.head_dim
+            )
+        )
+        angles = positions.unsqueeze(-1) * inv_freq
+        return torch.cos(angles).to(dtype=dtype), torch.sin(angles).to(dtype=dtype)
+
+    @staticmethod
+    def _apply_rotary(
+        states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        if cos.ndim == 2:
+            cos = cos[None, None, :, :]
+            sin = sin[None, None, :, :]
+        else:
+            cos = cos[:, None, :, :]
+            sin = sin[:, None, :, :]
+
+        states_even = states[..., 0::2]
+        states_odd = states[..., 1::2]
+        rotated = torch.empty_like(states)
+        rotated[..., 0::2] = states_even * cos - states_odd * sin
+        rotated[..., 1::2] = states_even * sin + states_odd * cos
+        return rotated
 
     def forward(
         self,
@@ -341,7 +387,51 @@ class RotaryPositionEmbedding(nn.Module):
         key: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError("RotaryPositionEmbedding is a structural skeleton.")
+        if query.ndim != 4:
+            raise ValueError("query must have shape [B, H, S, Dh]")
+        if key.ndim != 4:
+            raise ValueError("key must have shape [B, Hkv, S, Dh]")
+        if key.device != query.device:
+            raise ValueError("query and key must be on the same device")
+
+        batch_size, num_heads, seq_length, head_dim = query.shape
+        if num_heads != self.config.num_attention_heads:
+            raise ValueError("query head count must match config.num_attention_heads")
+        if key.shape[1] != self.config.num_key_value_heads:
+            raise ValueError("key head count must match config.num_key_value_heads")
+        if key.shape[0] != batch_size or key.shape[2] != seq_length or key.shape[3] != head_dim:
+            raise ValueError("query and key must share B, S, and Dh dimensions")
+        if head_dim != self.config.head_dim:
+            raise ValueError("query/key head_dim must match config.head_dim")
+        if head_dim % 2 != 0:
+            raise ValueError("RoPE requires an even head_dim")
+
+        if position_ids.ndim == 1:
+            if position_ids.shape[0] != seq_length:
+                raise ValueError("1-D position_ids must have shape [S]")
+        elif position_ids.ndim == 2:
+            if position_ids.shape != (batch_size, seq_length):
+                raise ValueError("2-D position_ids must have shape [B, S]")
+        else:
+            raise ValueError("position_ids must have shape [S] or [B, S]")
+
+        cos_query, sin_query = self._build_cos_sin(
+            position_ids,
+            device=query.device,
+            dtype=query.dtype,
+        )
+        rotated_query = self._apply_rotary(query, cos_query, sin_query)
+
+        if key.dtype == query.dtype:
+            cos_key, sin_key = cos_query, sin_query
+        else:
+            cos_key, sin_key = self._build_cos_sin(
+                position_ids,
+                device=key.device,
+                dtype=key.dtype,
+            )
+        rotated_key = self._apply_rotary(key, cos_key, sin_key)
+        return rotated_query, rotated_key
 
 
 class KVCache(nn.Module):

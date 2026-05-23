@@ -11,6 +11,7 @@ from mini_llm_infer.reference.transformer import (
     NextTokenSelector,
     QKVProjection,
     RMSNorm,
+    RotaryPositionEmbedding,
     SinusoidalPositionEncoding,
     TokenEmbedding,
     TransformerConfig,
@@ -63,6 +64,33 @@ def expected_rms_norm(
     variance = hidden_states_fp32.pow(2).mean(dim=-1, keepdim=True)
     normalized = hidden_states_fp32 * torch.rsqrt(variance + eps)
     return normalized.to(dtype=hidden_states.dtype) * weight
+
+
+def expected_rope(
+    states: torch.Tensor,
+    position_ids: torch.Tensor,
+    theta: float,
+) -> torch.Tensor:
+    head_dim = states.shape[-1]
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=states.device) / head_dim)
+    )
+    angles = position_ids.to(device=states.device, dtype=torch.float32).unsqueeze(-1) * inv_freq
+    cos = torch.cos(angles).to(dtype=states.dtype)
+    sin = torch.sin(angles).to(dtype=states.dtype)
+    if position_ids.ndim == 1:
+        cos = cos[None, None, :, :]
+        sin = sin[None, None, :, :]
+    else:
+        cos = cos[:, None, :, :]
+        sin = sin[:, None, :, :]
+
+    states_even = states[..., 0::2]
+    states_odd = states[..., 1::2]
+    rotated = torch.empty_like(states)
+    rotated[..., 0::2] = states_even * cos - states_odd * sin
+    rotated[..., 1::2] = states_even * sin + states_odd * cos
+    return rotated
 
 
 def test_transformer_config_head_dim() -> None:
@@ -173,6 +201,85 @@ def test_qkv_projection_matches_exact_values_and_gqa_layout() -> None:
     torch.testing.assert_close(query, expected_query, rtol=0, atol=0)
     torch.testing.assert_close(key, expected_key, rtol=0, atol=0)
     torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
+
+
+def test_rotary_position_embedding_matches_formula_for_batched_positions() -> None:
+    config = make_config(hidden_size=8, num_attention_heads=2, num_key_value_heads=1)
+    rope = RotaryPositionEmbedding(config)
+    query = torch.arange(2 * 2 * 3 * config.head_dim, dtype=torch.float32).view(
+        2,
+        config.num_attention_heads,
+        3,
+        config.head_dim,
+    )
+    key = torch.arange(
+        100.0,
+        100.0 + 2 * config.num_key_value_heads * 3 * config.head_dim,
+        dtype=torch.float32,
+    ).view(2, config.num_key_value_heads, 3, config.head_dim)
+    position_ids = torch.tensor([[0, 1, 3], [2, 4, 5]], dtype=torch.long)
+
+    rotated_query, rotated_key = rope(query, key, position_ids)
+
+    assert rotated_query.shape == query.shape
+    assert rotated_key.shape == key.shape
+    assert rotated_query.dtype == query.dtype
+    assert rotated_key.dtype == key.dtype
+    torch.testing.assert_close(
+        rotated_query,
+        expected_rope(query, position_ids, config.rope_theta),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        rotated_key,
+        expected_rope(key, position_ids, config.rope_theta),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_rotary_position_embedding_broadcasts_1d_positions_across_batch() -> None:
+    config = make_config(hidden_size=8, num_attention_heads=2, num_key_value_heads=1)
+    rope = RotaryPositionEmbedding(config)
+    base_query = torch.tensor(
+        [
+            [[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]],
+            [[[9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]]],
+        ],
+        dtype=torch.float64,
+    )
+    query = torch.cat((base_query, base_query + 100.0), dim=1)
+    key = base_query + 20.0
+    position_ids = torch.tensor([0, 2], dtype=torch.long)
+
+    rotated_query, rotated_key = rope(query, key, position_ids)
+
+    assert rotated_query.dtype == torch.float64
+    assert rotated_key.dtype == torch.float64
+    torch.testing.assert_close(
+        rotated_query,
+        expected_rope(query, position_ids, config.rope_theta),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    torch.testing.assert_close(
+        rotated_key,
+        expected_rope(key, position_ids, config.rope_theta),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_rotary_position_embedding_rejects_odd_head_dim() -> None:
+    config = make_config(hidden_size=6, num_attention_heads=2, num_key_value_heads=1)
+    rope = RotaryPositionEmbedding(config)
+    query = torch.zeros(1, config.num_attention_heads, 2, config.head_dim)
+    key = torch.zeros(1, config.num_key_value_heads, 2, config.head_dim)
+    position_ids = torch.tensor([0, 1], dtype=torch.long)
+
+    with pytest.raises(ValueError, match="even head_dim"):
+        rope(query, key, position_ids)
 
 
 def test_feed_forward_matches_swiglu_reference_formula() -> None:
