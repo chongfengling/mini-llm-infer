@@ -104,6 +104,15 @@ def test_transformer_config_head_dim() -> None:
     assert config.head_dim == 16
 
 
+def test_transformer_config_rejects_invalid_attention_dimensions() -> None:
+    with pytest.raises(ValueError, match="hidden_size must be divisible"):
+        make_config(hidden_size=7, num_attention_heads=2)
+    with pytest.raises(ValueError, match="num_attention_heads must be divisible"):
+        make_config(hidden_size=8, num_attention_heads=2, num_key_value_heads=3)
+    with pytest.raises(ValueError, match="vocab_size must be positive"):
+        make_config(vocab_size=0)
+
+
 def test_token_embedding_shapes_lookup_and_exact_values() -> None:
     config = make_config(vocab_size=7, hidden_size=4)
     embedding = TokenEmbedding(config)
@@ -404,6 +413,17 @@ def test_causal_self_attention_decode_cache_matches_full_forward_last_token() ->
     torch.testing.assert_close(next_cache[1], full_cache[1], rtol=1e-5, atol=1e-5)
 
 
+def test_causal_self_attention_rejects_bad_attention_mask_shape() -> None:
+    config = make_config(hidden_size=8, num_attention_heads=2, num_key_value_heads=1)
+    attention = CausalSelfAttention(config)
+    hidden_states = torch.randn(1, 3, config.hidden_size)
+
+    with pytest.raises(ValueError, match="attention_mask must match"):
+        attention(hidden_states, attention_mask=torch.zeros(1, 1, 3, 2))
+    with pytest.raises(ValueError, match="head dimension"):
+        attention(hidden_states, attention_mask=torch.zeros(1, 3, 3, 3))
+
+
 def test_decoder_block_applies_pre_norm_residuals_and_forwards_cache_args() -> None:
     class AddOneNorm(torch.nn.Module):
         def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -572,6 +592,57 @@ def test_decoder_only_transformer_returns_no_cache_when_disabled_and_validates_i
         model(input_ids, position_ids=torch.tensor([0, 4]))
 
 
+def test_decoder_only_transformer_decode_cache_matches_full_forward_last_token() -> None:
+    torch.manual_seed(4321)
+    config = make_config(
+        vocab_size=11,
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=8,
+    )
+    model = DecoderOnlyTransformer(config)
+    prompt = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    next_id = torch.tensor([[4]], dtype=torch.long)
+
+    _, cache = model(prompt, use_cache=True)
+    assert cache is not None
+    decode_logits, next_cache = model(next_id, past_key_values=cache, use_cache=True)
+    full_logits, _ = model(torch.cat((prompt, next_id), dim=1), use_cache=False)
+
+    assert next_cache is not None
+    assert len(next_cache) == config.num_hidden_layers
+    torch.testing.assert_close(decode_logits, full_logits[:, -1:, :], rtol=1e-5, atol=1e-5)
+
+
+def test_decoder_only_transformer_backpropagates_next_token_loss() -> None:
+    torch.manual_seed(8765)
+    config = make_config(
+        vocab_size=13,
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=8,
+    )
+    model = DecoderOnlyTransformer(config)
+    tokens = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    input_ids = tokens[:, :-1]
+    target_ids = tokens[:, 1:]
+
+    logits, cache = model(input_ids, use_cache=False)
+    loss = F.cross_entropy(logits.reshape(-1, config.vocab_size), target_ids.reshape(-1))
+    loss.backward()
+
+    assert cache is None
+    assert torch.isfinite(loss)
+    assert model.token_embedding.embedding.weight.grad is not None
+    assert torch.isfinite(model.token_embedding.embedding.weight.grad).all()
+    assert model.lm_head.linear.weight.grad is not None
+    assert torch.isfinite(model.lm_head.linear.weight.grad).all()
+
+
 def test_feed_forward_matches_swiglu_reference_formula() -> None:
     config = make_config(hidden_size=3, intermediate_size=4, num_attention_heads=1)
     feed_forward = FeedForward(config)
@@ -725,6 +796,17 @@ def test_rms_norm_accumulates_statistics_in_float32_for_half_precision() -> None
     assert normalized_states.dtype == torch.float16
     assert torch.isfinite(normalized_states).all()
     torch.testing.assert_close(normalized_states, expected, rtol=0, atol=0)
+
+
+def test_rms_norm_preserves_input_dtype_when_weight_is_float32() -> None:
+    config = make_config(hidden_size=4, num_attention_heads=2)
+    rms_norm = RMSNorm(config)
+    hidden_states = torch.tensor([[[1.0, -2.0, 3.0, -4.0]]], dtype=torch.float16)
+
+    normalized_states = rms_norm(hidden_states)
+
+    assert rms_norm.weight.dtype == torch.float32
+    assert normalized_states.dtype == hidden_states.dtype
 
 
 def test_sinusoidal_position_encoding_matches_formula_for_batched_ids() -> None:

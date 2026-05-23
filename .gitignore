@@ -16,6 +16,7 @@ __pycache__/
 venv/
 
 # Model artifacts
+data/
 models/
 artifacts/
 profile_results/
@@ -35,3 +36,4 @@ profile_results/
 python/mini_llm_infer/reference/__init__.py
 python/mini_llm_infer/reference/tiny_transformer.py
 tests/python/test_tiny_transformer.py
+python/mini_llm_infer.egg-info/

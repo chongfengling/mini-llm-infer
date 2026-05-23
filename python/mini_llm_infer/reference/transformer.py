@@ -1,8 +1,8 @@
-"""Decoder-only Transformer skeleton.
+"""Decoder-only Transformer reference components.
 
-This file intentionally describes the model structure instead of implementing
-the math. Each module declares its role, expected inputs, outputs, and tensor
-shapes.
+This file implements a small, explicit PyTorch reference for the model pieces
+used by LLaMA/Qwen-style decoder-only inference and training. Each module also
+declares its role, expected inputs, outputs, and tensor shapes.
 
 Shape symbols:
     B    = batch size
@@ -19,12 +19,12 @@ Shape symbols:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
-from torch import nn
 import torch.nn.functional as F
-import math
+from torch import nn
 
 
 LayerKV = tuple[torch.Tensor, torch.Tensor]
@@ -55,6 +55,27 @@ class TransformerConfig:
     max_position_embeddings: int = 64
     rope_theta: float = 10000.0
     rms_norm_eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        for name in (
+            "vocab_size",
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "max_position_embeddings",
+        ):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+        if self.rope_theta <= 0:
+            raise ValueError("rope_theta must be positive")
+        if self.rms_norm_eps <= 0:
+            raise ValueError("rms_norm_eps must be positive")
+        if self.hidden_size % self.num_attention_heads != 0:
+            raise ValueError("hidden_size must be divisible by num_attention_heads")
+        if self.num_attention_heads % self.num_key_value_heads != 0:
+            raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
 
     @property
     def head_dim(self) -> int:
@@ -234,7 +255,7 @@ class RMSNorm(nn.Module):
         hidden_states_fp32 = hidden_states.to(dtype=torch.float32)
         variance = hidden_states_fp32.pow(2).mean(dim=-1, keepdim=True)  # [B, S, 1]
         normalized_states = hidden_states_fp32 * torch.rsqrt(variance + self.config.rms_norm_eps)
-        return normalized_states.to(dtype=input_dtype) * self.weight
+        return normalized_states.to(dtype=input_dtype) * self.weight.to(dtype=input_dtype)
 
 
 class QKVProjection(nn.Module):
@@ -458,7 +479,7 @@ class KVCache(nn.Module):
 
     Note:
         Training usually does not use KV cache. The sequence dimension is
-        dimension 2 because Q/K/V tensors in this skeleton use attention layout
+        dimension 2 because Q/K/V tensors in this reference use attention layout
         [B, heads, S, Dh].
     """
 
@@ -515,8 +536,8 @@ class CausalSelfAttention(nn.Module):
 
     Forward input:
         hidden_states: Tensor [B, S, D]
-        attention_mask: optional additive Tensor [B, 1, S, Skv + S] or
-            [1, 1, S, Skv + S]. Values are added to attention scores.
+        attention_mask: optional additive Tensor broadcastable to
+            [B, H, S, Skv + S]. Values are added to attention scores.
         position_ids: optional LongTensor [B, S] or [S]. If omitted, positions
             are inferred from the past cache length.
         past_key_value: optional tuple
@@ -617,6 +638,14 @@ class CausalSelfAttention(nn.Module):
         )
 
         if attention_mask is not None:
+            if attention_mask.ndim != 4:
+                raise ValueError("attention_mask must have shape [B or 1, H or 1, S, Skv + S]")
+            if attention_mask.shape[0] not in (1, batch_size):
+                raise ValueError("attention_mask batch dimension must be 1 or B")
+            if attention_mask.shape[1] not in (1, self.config.num_attention_heads):
+                raise ValueError("attention_mask head dimension must be 1 or H")
+            if attention_mask.shape[-2:] != (seq_length, total_key_length):
+                raise ValueError("attention_mask must match current query and key lengths")
             attention_mask = attention_mask.to(
                 device=attention_scores.device,
                 dtype=attention_scores.dtype,
@@ -692,7 +721,7 @@ class DecoderBlock(nn.Module):
 
     Forward input:
         hidden_states: Tensor [B, S, D]
-        attention_mask: optional Tensor [B, 1, S, Skv + S]
+        attention_mask: optional additive Tensor broadcastable to [B, H, S, Skv + S]
         position_ids: optional LongTensor [B, S] or [S]
         past_key_value: optional tuple
             past_key: Tensor [B, Hkv, Skv, Dh]
@@ -784,15 +813,14 @@ class DecoderOnlyTransformer(nn.Module):
     Main structure:
         input_ids
           -> TokenEmbedding
-          -> optional SinusoidalPositionEncoding, or RoPE inside attention
-          -> DecoderBlock x L
+          -> DecoderBlock x L, with RoPE applied inside attention
           -> Final RMSNorm
           -> LMHead
           -> logits
 
     Forward input:
         input_ids: LongTensor [B, S]
-        attention_mask: optional Tensor [B, 1, S, Skv + S]
+        attention_mask: optional additive Tensor broadcastable to [B, H, S, Skv + S]
         position_ids: optional LongTensor [B, S] or [S]
         past_key_values: optional list length L
             each item:
