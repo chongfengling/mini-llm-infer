@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 F = torch.nn.functional
 
 from mini_llm_infer.reference.transformer import (
+    QKVProjection,
     RMSNorm,
     SinusoidalPositionEncoding,
     TokenEmbedding,
@@ -18,6 +19,7 @@ def make_config(
     vocab_size: int = 32,
     hidden_size: int = 6,
     num_attention_heads: int = 2,
+    num_key_value_heads: int | None = None,
     max_position_embeddings: int = 12,
 ) -> TransformerConfig:
     return TransformerConfig(
@@ -26,7 +28,9 @@ def make_config(
         intermediate_size=16,
         num_hidden_layers=2,
         num_attention_heads=num_attention_heads,
-        num_key_value_heads=num_attention_heads,
+        num_key_value_heads=(
+            num_attention_heads if num_key_value_heads is None else num_key_value_heads
+        ),
         max_position_embeddings=max_position_embeddings,
     )
 
@@ -98,6 +102,73 @@ def test_token_embedding_backpropagates_to_selected_rows() -> None:
     expected_grad[2] = 1.0
     assert embedding.embedding.weight.grad is not None
     torch.testing.assert_close(embedding.embedding.weight.grad, expected_grad, rtol=0, atol=0)
+
+
+def test_qkv_projection_matches_exact_values_and_gqa_layout() -> None:
+    config = make_config(hidden_size=6, num_attention_heads=3, num_key_value_heads=1)
+    qkv_projection = QKVProjection(config)
+    hidden_states = torch.tensor(
+        [
+            [
+                [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+                [10.0, 11.0, 12.0, 13.0, 14.0, 15.0],
+                [20.0, 21.0, 22.0, 23.0, 24.0, 25.0],
+            ],
+            [
+                [100.0, 101.0, 102.0, 103.0, 104.0, 105.0],
+                [110.0, 111.0, 112.0, 113.0, 114.0, 115.0],
+                [120.0, 121.0, 122.0, 123.0, 124.0, 125.0],
+            ],
+        ],
+        dtype=torch.float32,
+    )
+
+    with torch.no_grad():
+        qkv_projection.q_proj.weight.copy_(torch.eye(config.hidden_size))
+        qkv_projection.k_proj.weight.zero_()
+        qkv_projection.k_proj.weight[0, 4] = 1.0
+        qkv_projection.k_proj.weight[1, 5] = 1.0
+        qkv_projection.v_proj.weight.zero_()
+        qkv_projection.v_proj.weight[0, 1] = 1.0
+        qkv_projection.v_proj.weight[1, 3] = -1.0
+
+    query, key, value = qkv_projection(hidden_states)
+
+    expected_query = hidden_states.view(
+        2,
+        3,
+        config.num_attention_heads,
+        config.head_dim,
+    ).transpose(1, 2)
+    expected_key = hidden_states[..., [4, 5]].view(
+        2,
+        3,
+        config.num_key_value_heads,
+        config.head_dim,
+    ).transpose(1, 2)
+    expected_value_linear = torch.stack((hidden_states[..., 1], -hidden_states[..., 3]), dim=-1)
+    expected_value = expected_value_linear.view(
+        2,
+        3,
+        config.num_key_value_heads,
+        config.head_dim,
+    ).transpose(1, 2)
+
+    assert qkv_projection.q_proj.bias is None
+    assert qkv_projection.k_proj.bias is None
+    assert qkv_projection.v_proj.bias is None
+    assert qkv_projection.q_proj.weight.shape == (config.hidden_size, config.hidden_size)
+    assert qkv_projection.k_proj.weight.shape == (
+        config.num_key_value_heads * config.head_dim,
+        config.hidden_size,
+    )
+    assert qkv_projection.v_proj.weight.shape == qkv_projection.k_proj.weight.shape
+    assert query.shape == (2, config.num_attention_heads, 3, config.head_dim)
+    assert key.shape == (2, config.num_key_value_heads, 3, config.head_dim)
+    assert value.shape == key.shape
+    torch.testing.assert_close(query, expected_query, rtol=0, atol=0)
+    torch.testing.assert_close(key, expected_key, rtol=0, atol=0)
+    torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
 
 
 def test_rms_norm_matches_reference_formula_and_scales_channels() -> None:

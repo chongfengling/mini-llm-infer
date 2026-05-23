@@ -242,9 +242,12 @@ class QKVProjection(nn.Module):
         Produce query, key, and value tensors used by self-attention.
 
     Parameters:
-        q_proj: [D, H * Dh] == [D, D]
-        k_proj: [D, Hkv * Dh]
-        v_proj: [D, Hkv * Dh]
+        q_proj.weight: Tensor [H * Dh, D] == [D, D]
+        k_proj.weight: Tensor [Hkv * Dh, D]
+        v_proj.weight: Tensor [Hkv * Dh, D]
+
+        PyTorch Linear stores weights as [out_features, in_features] and
+        computes ``output = hidden_states @ weight.T``.
 
     Forward input:
         hidden_states: Tensor [B, S, D]
@@ -254,6 +257,15 @@ class QKVProjection(nn.Module):
         key:   Tensor [B, Hkv, S, Dh]
         value: Tensor [B, Hkv, S, Dh]
 
+    Math:
+        query_linear = q_proj(hidden_states)  # [B, S, H * Dh]
+        key_linear   = k_proj(hidden_states)  # [B, S, Hkv * Dh]
+        value_linear = v_proj(hidden_states)  # [B, S, Hkv * Dh]
+
+        query = query_linear.view(B, S, H, Dh).transpose(1, 2)
+        key   = key_linear.view(B, S, Hkv, Dh).transpose(1, 2)
+        value = value_linear.view(B, S, Hkv, Dh).transpose(1, 2)
+
     Note:
         If Hkv == H, this is normal multi-head attention.
         If Hkv < H, this is grouped-query attention or multi-query attention.
@@ -262,14 +274,40 @@ class QKVProjection(nn.Module):
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
-        # Example real implementation:
-        # self.q_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        # kv_size = config.num_key_value_heads * config.head_dim
-        # self.k_proj = nn.Linear(config.hidden_size, kv_size, bias=False)
-        # self.v_proj = nn.Linear(config.hidden_size, kv_size, bias=False)
+        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        kv_size = config.num_key_value_heads * config.head_dim
+        self.k_proj = nn.Linear(config.hidden_size, kv_size, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, kv_size, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        raise NotImplementedError("QKVProjection is a structural skeleton.")
+        q = self.q_proj(hidden_states)
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
+
+        batch_size, seq_length, _ = hidden_states.shape
+        q = q.view(
+            batch_size,
+            seq_length,
+            self.config.num_attention_heads,
+            self.config.head_dim,
+        )
+        k = k.view(
+            batch_size,
+            seq_length,
+            self.config.num_key_value_heads,
+            self.config.head_dim,
+        )
+        v = v.view(
+            batch_size,
+            seq_length,
+            self.config.num_key_value_heads,
+            self.config.head_dim,
+        )
+
+        q = q.transpose(1, 2)  # [B, H, S, Dh]
+        k = k.transpose(1, 2)  # [B, Hkv, S, Dh]
+        v = v.transpose(1, 2)  # [B, Hkv, S, Dh]
+        return q, k, v
 
 
 class RotaryPositionEmbedding(nn.Module):
