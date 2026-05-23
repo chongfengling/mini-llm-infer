@@ -7,6 +7,7 @@ F = torch.nn.functional
 
 from mini_llm_infer.reference.transformer import (
     CausalSelfAttention,
+    DecoderBlock,
     FeedForward,
     KVCache,
     LMHead,
@@ -400,6 +401,76 @@ def test_causal_self_attention_decode_cache_matches_full_forward_last_token() ->
     torch.testing.assert_close(decode_output, full_output[:, -1:, :], rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(next_cache[0], full_cache[0], rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(next_cache[1], full_cache[1], rtol=1e-5, atol=1e-5)
+
+
+def test_decoder_block_applies_pre_norm_residuals_and_forwards_cache_args() -> None:
+    class AddOneNorm(torch.nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states + 1.0
+
+    class SubtractHalfNorm(torch.nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states - 0.5
+
+    class CapturingAttention(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: dict[str, object] = {}
+            self.present = (torch.tensor([1.0]), torch.tensor([2.0]))
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            *,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.Tensor | None = None,
+            past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
+            use_cache: bool = False,
+        ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+            self.seen = {
+                "hidden_states": hidden_states,
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+                "past_key_value": past_key_value,
+                "use_cache": use_cache,
+            }
+            return hidden_states * 2.0, self.present
+
+    class TripleMLP(torch.nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states * 3.0
+
+    config = make_config(hidden_size=4, num_attention_heads=2)
+    block = DecoderBlock(config)
+    attention = CapturingAttention()
+    block.input_norm = AddOneNorm()
+    block.self_attn = attention
+    block.post_attention_norm = SubtractHalfNorm()
+    block.mlp = TripleMLP()
+    hidden_states = torch.tensor([[[1.0, -2.0, 3.0, -4.0]]])
+    attention_mask = torch.tensor([[[[0.0]]]])
+    position_ids = torch.tensor([5])
+    past_key_value = (torch.zeros(1, 2, 3, 2), torch.ones(1, 2, 3, 2))
+
+    output, present_key_value = block(
+        hidden_states,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        past_key_value=past_key_value,
+        use_cache=True,
+    )
+
+    input_normed = hidden_states + 1.0
+    after_attention = hidden_states + input_normed * 2.0
+    expected = after_attention + (after_attention - 0.5) * 3.0
+
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    assert present_key_value is attention.present
+    torch.testing.assert_close(attention.seen["hidden_states"], input_normed, rtol=0, atol=0)
+    assert attention.seen["attention_mask"] is attention_mask
+    assert attention.seen["position_ids"] is position_ids
+    assert attention.seen["past_key_value"] is past_key_value
+    assert attention.seen["use_cache"] is True
 
 
 def test_feed_forward_matches_swiglu_reference_formula() -> None:

@@ -722,7 +722,21 @@ class DecoderBlock(nn.Module):
         past_key_value: LayerKV | None = None,
         use_cache: bool = False,
     ) -> tuple[torch.Tensor, LayerKV | None]:
-        raise NotImplementedError("DecoderBlock is a structural skeleton.")
+        residual = hidden_states
+        hidden_states = self.input_norm(hidden_states)
+        attn_output, present_key_value = self.self_attn(
+            hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_value=past_key_value,
+            use_cache=use_cache,
+        )
+        hidden_states = residual + attn_output
+        residual = hidden_states
+        hidden_states = self.post_attention_norm(hidden_states)
+        mlp_output = self.mlp(hidden_states)
+        hidden_states = residual + mlp_output
+        return hidden_states, present_key_value
 
 
 class LMHead(nn.Module):
