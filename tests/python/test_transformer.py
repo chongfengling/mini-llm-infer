@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 F = torch.nn.functional
 
 from mini_llm_infer.reference.transformer import (
+    FeedForward,
     QKVProjection,
     RMSNorm,
     SinusoidalPositionEncoding,
@@ -18,6 +19,7 @@ def make_config(
     *,
     vocab_size: int = 32,
     hidden_size: int = 6,
+    intermediate_size: int = 16,
     num_attention_heads: int = 2,
     num_key_value_heads: int | None = None,
     max_position_embeddings: int = 12,
@@ -25,7 +27,7 @@ def make_config(
     return TransformerConfig(
         vocab_size=vocab_size,
         hidden_size=hidden_size,
-        intermediate_size=16,
+        intermediate_size=intermediate_size,
         num_hidden_layers=2,
         num_attention_heads=num_attention_heads,
         num_key_value_heads=(
@@ -169,6 +171,73 @@ def test_qkv_projection_matches_exact_values_and_gqa_layout() -> None:
     torch.testing.assert_close(query, expected_query, rtol=0, atol=0)
     torch.testing.assert_close(key, expected_key, rtol=0, atol=0)
     torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
+
+
+def test_feed_forward_matches_swiglu_reference_formula() -> None:
+    config = make_config(hidden_size=3, intermediate_size=4, num_attention_heads=1)
+    feed_forward = FeedForward(config)
+    hidden_states = torch.tensor(
+        [
+            [[-1.0, 0.5, 2.0], [3.0, -0.5, 1.0]],
+            [[0.25, -2.0, 1.5], [2.0, 1.0, -1.0]],
+        ],
+        dtype=torch.float32,
+    )
+
+    with torch.no_grad():
+        feed_forward.gate_proj.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, -1.0, 0.5],
+                    [0.0, 2.0, -0.5],
+                    [-1.5, 0.0, 1.0],
+                    [0.25, -0.75, 1.25],
+                ],
+                dtype=torch.float32,
+            )
+        )
+        feed_forward.up_proj.weight.copy_(
+            torch.tensor(
+                [
+                    [0.5, 1.0, -1.0],
+                    [-1.0, 0.25, 0.75],
+                    [1.5, -0.5, 0.0],
+                    [0.0, 1.25, -0.25],
+                ],
+                dtype=torch.float32,
+            )
+        )
+        feed_forward.down_proj.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, -0.5, 0.25, 0.0],
+                    [0.0, 0.75, -1.0, 0.5],
+                    [-0.25, 0.0, 0.5, 1.0],
+                ],
+                dtype=torch.float32,
+            )
+        )
+
+    mlp_output = feed_forward(hidden_states)
+
+    gate = F.silu(F.linear(hidden_states, feed_forward.gate_proj.weight))
+    up = F.linear(hidden_states, feed_forward.up_proj.weight)
+    expected = F.linear(gate * up, feed_forward.down_proj.weight)
+
+    assert feed_forward.gate_proj.bias is None
+    assert feed_forward.up_proj.bias is None
+    assert feed_forward.down_proj.bias is None
+    assert feed_forward.gate_proj.weight.shape == (
+        config.intermediate_size,
+        config.hidden_size,
+    )
+    assert feed_forward.up_proj.weight.shape == feed_forward.gate_proj.weight.shape
+    assert feed_forward.down_proj.weight.shape == (
+        config.hidden_size,
+        config.intermediate_size,
+    )
+    assert mlp_output.shape == hidden_states.shape
+    torch.testing.assert_close(mlp_output, expected, rtol=0, atol=0)
 
 
 def test_rms_norm_matches_reference_formula_and_scales_channels() -> None:

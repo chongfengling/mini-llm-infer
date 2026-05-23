@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 
 LayerKV = tuple[torch.Tensor, torch.Tensor]
@@ -442,10 +443,13 @@ class FeedForward(nn.Module):
         Apply a per-token non-linear transformation. It changes features inside
         each token representation but does not mix information across tokens.
 
-    Common SwiGLU parameters:
-        gate_proj: [D, Dff]
-        up_proj: [D, Dff]
-        down_proj: [Dff, D]
+    SwiGLU parameters:
+        gate_proj.weight: Tensor [Dff, D]
+        up_proj.weight: Tensor [Dff, D]
+        down_proj.weight: Tensor [D, Dff]
+
+        PyTorch Linear stores weights as [out_features, in_features] and
+        computes ``output = hidden_states @ weight.T``.
 
     Forward input:
         hidden_states: Tensor [B, S, D]
@@ -457,18 +461,27 @@ class FeedForward(nn.Module):
 
     Forward output:
         mlp_output: Tensor [B, S, D]
+
+    Math:
+        gate = silu(gate_proj(hidden_states))
+        up = up_proj(hidden_states)
+        activated = gate * up
+        mlp_output = down_proj(activated)
     """
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
-        # Example real implementation:
-        # self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        # self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        # self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("FeedForward is a structural skeleton.")
+        gate = F.silu(self.gate_proj(hidden_states))  # [B, S, Dff]
+        up = self.up_proj(hidden_states)  # [B, S, Dff]
+        activated = gate * up  # [B, S, Dff]
+        mlp_output = self.down_proj(activated)  # [B, S, D]
+        return mlp_output
 
 
 class DecoderBlock(nn.Module):
