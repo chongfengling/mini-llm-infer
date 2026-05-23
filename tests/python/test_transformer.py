@@ -7,6 +7,8 @@ F = torch.nn.functional
 
 from mini_llm_infer.reference.transformer import (
     FeedForward,
+    LMHead,
+    NextTokenSelector,
     QKVProjection,
     RMSNorm,
     SinusoidalPositionEncoding,
@@ -238,6 +240,57 @@ def test_feed_forward_matches_swiglu_reference_formula() -> None:
     )
     assert mlp_output.shape == hidden_states.shape
     torch.testing.assert_close(mlp_output, expected, rtol=0, atol=0)
+
+
+def test_lm_head_matches_linear_projection_exact_values() -> None:
+    config = make_config(vocab_size=5, hidden_size=3, num_attention_heads=1)
+    lm_head = LMHead(config)
+    hidden_states = torch.tensor(
+        [
+            [[1.0, -2.0, 0.5], [0.0, 3.0, -1.0]],
+            [[-1.0, 0.25, 2.0], [4.0, -0.5, 1.5]],
+        ],
+        dtype=torch.float32,
+    )
+
+    with torch.no_grad():
+        lm_head.linear.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 0.0, -1.0],
+                    [0.5, -0.5, 0.25],
+                    [-1.0, 2.0, 0.0],
+                    [0.0, 1.5, -0.5],
+                    [2.0, -1.0, 1.0],
+                ],
+                dtype=torch.float32,
+            )
+        )
+
+    logits = lm_head(hidden_states)
+    expected = F.linear(hidden_states, lm_head.linear.weight)
+
+    assert lm_head.linear.bias is None
+    assert lm_head.linear.weight.shape == (config.vocab_size, config.hidden_size)
+    assert logits.shape == (2, 2, config.vocab_size)
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+
+
+def test_next_token_selector_returns_last_position_greedy_ids() -> None:
+    selector = NextTokenSelector()
+    logits = torch.tensor(
+        [
+            [[100.0, 0.0, 0.0, 0.0], [0.1, 2.0, 0.3, 1.0]],
+            [[0.0, 50.0, 0.0, 0.0], [-1.0, -2.0, 5.0, 4.0]],
+        ],
+        dtype=torch.float32,
+    )
+
+    next_token_ids = selector(logits)
+
+    assert next_token_ids.shape == (2,)
+    assert next_token_ids.dtype == torch.long
+    torch.testing.assert_close(next_token_ids, torch.tensor([1, 2], dtype=torch.long))
 
 
 def test_rms_norm_matches_reference_formula_and_scales_channels() -> None:

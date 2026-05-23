@@ -538,7 +538,10 @@ class LMHead(nn.Module):
         Map hidden states to vocabulary logits for next-token prediction.
 
     Parameters:
-        lm_head_weight: [D, V] or [V, D]
+        linear.weight: Tensor [V, D]
+
+        PyTorch Linear stores weights as [out_features, in_features] and
+        computes ``logits = hidden_states @ weight.T``.
 
     Forward input:
         hidden_states: Tensor [B, S, D]
@@ -556,11 +559,11 @@ class LMHead(nn.Module):
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
-        # Example real implementation:
-        # self.linear = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.linear = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("LMHead is a structural skeleton.")
+        logits = self.linear(hidden_states)  # [B, S, V]
+        return logits
 
 
 class DecoderOnlyTransformer(nn.Module):
@@ -637,21 +640,20 @@ class DecoderOnlyTransformer(nn.Module):
 
 
 class NextTokenSelector:
-    """Select the next token from logits.
+    """Greedy next-token selector.
 
     Role:
-        Convert model logits into a token id during generation.
+        Convert model logits into a token id during generation by selecting
+        the maximum-logit vocabulary entry at the last sequence position.
 
     Input:
         logits: Tensor [B, S, V]
 
     Output:
-        next_token_logits: Tensor [B, V]
-            Usually logits[:, -1, :].
         next_token_id: LongTensor [B]
-            Produced by greedy decoding, top-k/top-p sampling, or another
-            decoding strategy.
+            ``argmax(logits[:, -1, :], dim=-1)``.
     """
 
     def __call__(self, logits: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("NextTokenSelector is a structural skeleton.")
+        next_token_logits = logits[:, -1, :]
+        return next_token_logits.argmax(dim=-1)
