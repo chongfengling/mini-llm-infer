@@ -456,7 +456,9 @@ class KVCache(nn.Module):
             present_value: Tensor [B, Hkv, Skv + S, Dh]
 
     Note:
-        Training usually does not use KV cache.
+        Training usually does not use KV cache. The sequence dimension is
+        dimension 2 because Q/K/V tensors in this skeleton use attention layout
+        [B, heads, S, Dh].
     """
 
     def forward(
@@ -465,7 +467,36 @@ class KVCache(nn.Module):
         value: torch.Tensor,
         past_key_value: LayerKV | None = None,
     ) -> LayerKV:
-        raise NotImplementedError("KVCache is a structural skeleton.")
+        if key.ndim != 4:
+            raise ValueError("key must have shape [B, Hkv, S, Dh]")
+        if value.ndim != 4:
+            raise ValueError("value must have shape [B, Hkv, S, Dh]")
+        if value.shape != key.shape:
+            raise ValueError("key and value must have the same shape")
+        if value.device != key.device:
+            raise ValueError("key and value must be on the same device")
+        if value.dtype != key.dtype:
+            raise ValueError("key and value must have the same dtype")
+
+        if past_key_value is None:
+            return key, value
+        past_key, past_value = past_key_value
+        if past_key.ndim != 4:
+            raise ValueError("past_key must have shape [B, Hkv, Skv, Dh]")
+        if past_value.ndim != 4:
+            raise ValueError("past_value must have shape [B, Hkv, Skv, Dh]")
+        if past_value.shape != past_key.shape:
+            raise ValueError("past_key and past_value must have the same shape")
+        if past_key.shape[:2] != key.shape[:2] or past_key.shape[3] != key.shape[3]:
+            raise ValueError("past and current K/V must share B, Hkv, and Dh dimensions")
+        if past_key.device != key.device or past_value.device != key.device:
+            raise ValueError("past and current K/V must be on the same device")
+        if past_key.dtype != key.dtype or past_value.dtype != key.dtype:
+            raise ValueError("past and current K/V must have the same dtype")
+
+        present_key = torch.cat([past_key, key], dim=2)
+        present_value = torch.cat([past_value, value], dim=2)
+        return present_key, present_value
 
 
 class CausalSelfAttention(nn.Module):

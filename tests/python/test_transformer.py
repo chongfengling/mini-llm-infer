@@ -7,6 +7,7 @@ F = torch.nn.functional
 
 from mini_llm_infer.reference.transformer import (
     FeedForward,
+    KVCache,
     LMHead,
     NextTokenSelector,
     QKVProjection,
@@ -280,6 +281,53 @@ def test_rotary_position_embedding_rejects_odd_head_dim() -> None:
 
     with pytest.raises(ValueError, match="even head_dim"):
         rope(query, key, position_ids)
+
+
+def test_kv_cache_returns_current_tensors_without_past() -> None:
+    kv_cache = KVCache()
+    key = torch.arange(2 * 3 * 4 * 5, dtype=torch.float32).view(2, 3, 4, 5)
+    value = key + 1000.0
+
+    present_key, present_value = kv_cache(key, value)
+
+    assert present_key is key
+    assert present_value is value
+
+
+def test_kv_cache_appends_past_and_current_sequence_dim_exact_values() -> None:
+    kv_cache = KVCache()
+    past_key = torch.arange(1 * 2 * 3 * 4, dtype=torch.float32).view(1, 2, 3, 4)
+    past_value = past_key + 100.0
+    key = torch.arange(200.0, 200.0 + 1 * 2 * 2 * 4, dtype=torch.float32).view(1, 2, 2, 4)
+    value = key + 100.0
+
+    present_key, present_value = kv_cache(key, value, (past_key, past_value))
+
+    assert present_key.shape == (1, 2, 5, 4)
+    assert present_value.shape == present_key.shape
+    torch.testing.assert_close(present_key, torch.cat((past_key, key), dim=2), rtol=0, atol=0)
+    torch.testing.assert_close(
+        present_value,
+        torch.cat((past_value, value), dim=2),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_kv_cache_rejects_incompatible_shapes() -> None:
+    kv_cache = KVCache()
+    key = torch.zeros(1, 2, 1, 4)
+    value = torch.zeros(1, 2, 2, 4)
+
+    with pytest.raises(ValueError, match="same shape"):
+        kv_cache(key, value)
+
+    past_key = torch.zeros(1, 3, 2, 4)
+    past_value = torch.zeros_like(past_key)
+    value = torch.zeros_like(key)
+
+    with pytest.raises(ValueError, match="share B, Hkv, and Dh"):
+        kv_cache(key, value, (past_key, past_value))
 
 
 def test_feed_forward_matches_swiglu_reference_formula() -> None:
