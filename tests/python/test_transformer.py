@@ -8,6 +8,7 @@ F = torch.nn.functional
 from mini_llm_infer.reference.transformer import (
     CausalSelfAttention,
     DecoderBlock,
+    DecoderOnlyTransformer,
     FeedForward,
     KVCache,
     LMHead,
@@ -471,6 +472,104 @@ def test_decoder_block_applies_pre_norm_residuals_and_forwards_cache_args() -> N
     assert attention.seen["position_ids"] is position_ids
     assert attention.seen["past_key_value"] is past_key_value
     assert attention.seen["use_cache"] is True
+
+
+def test_decoder_only_transformer_wires_layers_final_norm_lm_head_and_cache() -> None:
+    class CapturingLayer(torch.nn.Module):
+        def __init__(self, offset: float) -> None:
+            super().__init__()
+            self.offset = offset
+            self.seen: dict[str, object] = {}
+            self.present = (torch.full((1, 1), offset), torch.full((1, 1), -offset))
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            *,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.Tensor | None = None,
+            past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
+            use_cache: bool = False,
+        ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+            self.seen = {
+                "hidden_states": hidden_states,
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+                "past_key_value": past_key_value,
+                "use_cache": use_cache,
+            }
+            return hidden_states + self.offset, self.present
+
+    class DoubleNorm(torch.nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states * 2.0
+
+    class SumHead(torch.nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states.sum(dim=-1, keepdim=True)
+
+    config = make_config(vocab_size=6, hidden_size=3, num_attention_heads=1, max_position_embeddings=8)
+    model = DecoderOnlyTransformer(config)
+    layer0 = CapturingLayer(1.0)
+    layer1 = CapturingLayer(2.0)
+    model.layers = torch.nn.ModuleList([layer0, layer1])
+    model.final_norm = DoubleNorm()
+    model.lm_head = SumHead()
+    with torch.no_grad():
+        model.token_embedding.embedding.weight.copy_(
+            torch.arange(config.vocab_size * config.hidden_size, dtype=torch.float32).view(
+                config.vocab_size,
+                config.hidden_size,
+            )
+        )
+    input_ids = torch.tensor([[1, 2]], dtype=torch.long)
+    attention_mask = torch.zeros(1, 1, 2, 5)
+    past_key_values = [
+        (torch.zeros(1, 1, 3, 3), torch.ones(1, 1, 3, 3)),
+        (torch.full((1, 1, 3, 3), 2.0), torch.full((1, 1, 3, 3), 3.0)),
+    ]
+
+    logits, present_key_values = model(
+        input_ids,
+        attention_mask=attention_mask,
+        past_key_values=past_key_values,
+        use_cache=True,
+    )
+
+    embeds = F.embedding(input_ids, model.token_embedding.embedding.weight)
+    expected_hidden = (embeds + 1.0 + 2.0) * 2.0
+    expected_logits = expected_hidden.sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(logits, expected_logits, rtol=0, atol=0)
+    assert present_key_values == [layer0.present, layer1.present]
+    torch.testing.assert_close(layer0.seen["hidden_states"], embeds, rtol=0, atol=0)
+    torch.testing.assert_close(layer1.seen["hidden_states"], embeds + 1.0, rtol=0, atol=0)
+    assert layer0.seen["attention_mask"] is attention_mask
+    assert layer1.seen["attention_mask"] is attention_mask
+    torch.testing.assert_close(layer0.seen["position_ids"], torch.tensor([3, 4]), rtol=0, atol=0)
+    torch.testing.assert_close(layer1.seen["position_ids"], torch.tensor([3, 4]), rtol=0, atol=0)
+    assert layer0.seen["past_key_value"] is past_key_values[0]
+    assert layer1.seen["past_key_value"] is past_key_values[1]
+    assert layer0.seen["use_cache"] is True
+    assert layer1.seen["use_cache"] is True
+
+
+def test_decoder_only_transformer_returns_no_cache_when_disabled_and_validates_inputs() -> None:
+    config = make_config(vocab_size=6, hidden_size=4, num_attention_heads=2, max_position_embeddings=4)
+    model = DecoderOnlyTransformer(config)
+    input_ids = torch.tensor([[1, 2]], dtype=torch.long)
+
+    logits, present_key_values = model(input_ids, use_cache=False)
+
+    assert logits.shape == (1, 2, config.vocab_size)
+    assert present_key_values is None
+    with pytest.raises(ValueError, match="input_ids must have shape"):
+        model(torch.tensor([1, 2], dtype=torch.long))
+    with pytest.raises(ValueError, match="cannot be empty"):
+        model(torch.empty(1, 0, dtype=torch.long))
+    with pytest.raises(ValueError, match="past_key_values length"):
+        model(input_ids, past_key_values=[])
+    with pytest.raises(ValueError, match="exceed max_position_embeddings"):
+        model(input_ids, position_ids=torch.tensor([0, 4]))
 
 
 def test_feed_forward_matches_swiglu_reference_formula() -> None:

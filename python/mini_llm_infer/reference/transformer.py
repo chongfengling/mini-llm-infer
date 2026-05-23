@@ -830,7 +830,6 @@ class DecoderOnlyTransformer(nn.Module):
         super().__init__()
         self.config = config
         self.token_embedding = TokenEmbedding(config)
-        self.position_encoding = SinusoidalPositionEncoding(config)
         self.layers = nn.ModuleList([DecoderBlock(config) for _ in range(config.num_hidden_layers)])
         self.final_norm = RMSNorm(config)
         self.lm_head = LMHead(config)
@@ -841,10 +840,82 @@ class DecoderOnlyTransformer(nn.Module):
         *,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-        past_key_values: list[LayerKV] | None = None,
+        past_key_values: list[LayerKV | None] | None = None,
         use_cache: bool = False,
     ) -> tuple[torch.Tensor, list[LayerKV] | None]:
-        raise NotImplementedError("DecoderOnlyTransformer is a structural skeleton.")
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids must have shape [B, S]")
+        if input_ids.shape[1] == 0:
+            raise ValueError("input_ids cannot be empty")
+
+        batch_size, seq_length = input_ids.shape
+
+        # Give every decoder layer exactly one cache slot so the layer loop can
+        # treat prefill, decode, and no-cache forward uniformly.
+        if past_key_values is None:
+            past_key_values = [None] * len(self.layers)
+        if len(past_key_values) != len(self.layers):
+            raise ValueError("past_key_values length must match num_hidden_layers")
+
+        # All layers must share the same cached sequence length; otherwise a
+        # single position_ids tensor would not describe every layer correctly.
+        past_length = 0
+        if past_key_values and past_key_values[0] is not None:
+            past_length = past_key_values[0][0].shape[2]
+        for past_key_value in past_key_values:
+            layer_past_length = 0 if past_key_value is None else past_key_value[0].shape[2]
+            if layer_past_length != past_length:
+                raise ValueError("all layers must have the same past sequence length")
+
+        end_position = past_length + seq_length
+        if end_position > self.config.max_position_embeddings:
+            raise ValueError("sequence length exceeds max_position_embeddings")
+
+        # RoPE is applied inside each attention block, so the full model only
+        # needs to provide the token positions for the current chunk.
+        if position_ids is None:
+            position_ids = torch.arange(
+                past_length,
+                end_position,
+                device=input_ids.device,
+                dtype=torch.long,
+            )
+        else:
+            if position_ids.ndim == 1:
+                if position_ids.shape[0] != seq_length:
+                    raise ValueError("1-D position_ids must have shape [S]")
+            elif position_ids.ndim == 2:
+                if position_ids.shape != (batch_size, seq_length):
+                    raise ValueError("2-D position_ids must have shape [B, S]")
+            else:
+                raise ValueError("position_ids must have shape [S] or [B, S]")
+            position_ids = position_ids.to(device=input_ids.device, dtype=torch.long)
+            if torch.any(position_ids < 0):
+                raise ValueError("position_ids must be non-negative")
+            if torch.any(position_ids >= self.config.max_position_embeddings):
+                raise ValueError("position_ids exceed max_position_embeddings")
+
+        hidden_states = self.token_embedding(input_ids)
+
+        # Each DecoderBlock consumes its own past K/V and optionally returns the
+        # updated K/V for the same layer.
+        present_key_values: list[LayerKV] = []
+        for layer, past_key_value in zip(self.layers, past_key_values, strict=True):
+            hidden_states, present_key_value = layer(
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_value=past_key_value,
+                use_cache=use_cache,
+            )
+            if use_cache:
+                assert present_key_value is not None
+                present_key_values.append(present_key_value)
+
+        # Final decoder norm feeds the vocabulary projection.
+        hidden_states = self.final_norm(hidden_states)
+        logits = self.lm_head(hidden_states)
+        return logits, present_key_values if use_cache else None
 
 
 class NextTokenSelector:
