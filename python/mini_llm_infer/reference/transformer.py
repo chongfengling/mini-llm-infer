@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 import torch.nn.functional as F
+import math
 
 
 LayerKV = tuple[torch.Tensor, torch.Tensor]
@@ -508,14 +509,16 @@ class CausalSelfAttention(nn.Module):
 
     Submodules:
         qkv_proj: QKVProjection
-        rope: optional RotaryPositionEmbedding
-        kv_cache: optional KVCache during inference
+        rope: RotaryPositionEmbedding applied to Q/K
+        kv_cache: KVCache during decode/prefill caching
         o_proj: output projection [D, D]
 
     Forward input:
         hidden_states: Tensor [B, S, D]
-        attention_mask: optional Tensor [B, 1, S, Skv + S] or [1, 1, S, Skv + S]
-        position_ids: optional LongTensor [B, S] or [S]
+        attention_mask: optional additive Tensor [B, 1, S, Skv + S] or
+            [1, 1, S, Skv + S]. Values are added to attention scores.
+        position_ids: optional LongTensor [B, S] or [S]. If omitted, positions
+            are inferred from the past cache length.
         past_key_value: optional tuple
             past_key: Tensor [B, Hkv, Skv, Dh]
             past_value: Tensor [B, Hkv, Skv, Dh]
@@ -538,12 +541,31 @@ class CausalSelfAttention(nn.Module):
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
+        if config.num_attention_heads % config.num_key_value_heads != 0:
+            raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
         self.config = config
         self.qkv_proj = QKVProjection(config)
         self.rope = RotaryPositionEmbedding(config)
         self.kv_cache = KVCache()
-        # Example real implementation:
-        # self.o_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.o_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.num_q_per_kv = config.num_attention_heads // config.num_key_value_heads
+
+    @staticmethod
+    def _repeat_kv(x: torch.Tensor, num_repeats: int) -> torch.Tensor:
+        """Repeat KV heads to match the number of query heads."""
+
+        if num_repeats == 1:
+            return x
+        return x.repeat_interleave(num_repeats, dim=1)
+
+    @staticmethod
+    def _default_position_ids(
+        *,
+        seq_length: int,
+        past_length: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        return torch.arange(past_length, past_length + seq_length, device=device, dtype=torch.long)
 
     def forward(
         self,
@@ -554,7 +576,58 @@ class CausalSelfAttention(nn.Module):
         past_key_value: LayerKV | None = None,
         use_cache: bool = False,
     ) -> tuple[torch.Tensor, LayerKV | None]:
-        raise NotImplementedError("CausalSelfAttention is a structural skeleton.")
+        if hidden_states.ndim != 3:
+            raise ValueError("hidden_states must have shape [B, S, D]")
+        batch_size, seq_length, hidden_size = hidden_states.shape
+        if hidden_size != self.config.hidden_size:
+            raise ValueError("hidden_states last dimension must match config.hidden_size")
+
+        past_length = 0 if past_key_value is None else past_key_value[0].shape[2]
+        if position_ids is None:
+            position_ids = self._default_position_ids(
+                seq_length=seq_length,
+                past_length=past_length,
+                device=hidden_states.device,
+            )
+
+        query, key, value = self.qkv_proj(hidden_states)
+        query, key = self.rope(query, key, position_ids)
+
+        if past_key_value is not None or use_cache:
+            key, value = self.kv_cache(key, value, past_key_value)
+        present_key_value = (key, value) if use_cache else None
+
+        key_for_attn = self._repeat_kv(key, self.num_q_per_kv)
+        value_for_attn = self._repeat_kv(value, self.num_q_per_kv)
+
+        attention_scores = torch.matmul(query, key_for_attn.transpose(-1, -2))
+        attention_scores = attention_scores / math.sqrt(self.config.head_dim)
+
+        total_key_length = key_for_attn.shape[-2]
+        query_positions = torch.arange(
+            past_length,
+            past_length + seq_length,
+            device=hidden_states.device,
+        )
+        key_positions = torch.arange(total_key_length, device=hidden_states.device)
+        causal_mask = key_positions[None, :] > query_positions[:, None]
+        attention_scores = attention_scores.masked_fill(
+            causal_mask[None, None, :, :],
+            torch.finfo(attention_scores.dtype).min,
+        )
+
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(
+                device=attention_scores.device,
+                dtype=attention_scores.dtype,
+            )
+            attention_scores = attention_scores + attention_mask
+
+        attention_probs = F.softmax(attention_scores.float(), dim=-1).to(dtype=hidden_states.dtype)
+        context = torch.matmul(attention_probs, value_for_attn)
+        context = context.transpose(1, 2).contiguous().view(batch_size, seq_length, hidden_size)
+        attn_output = self.o_proj(context)
+        return attn_output, present_key_value
 
 
 class FeedForward(nn.Module):

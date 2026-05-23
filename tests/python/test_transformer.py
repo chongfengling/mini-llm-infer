@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 F = torch.nn.functional
 
 from mini_llm_infer.reference.transformer import (
+    CausalSelfAttention,
     FeedForward,
     KVCache,
     LMHead,
@@ -328,6 +329,77 @@ def test_kv_cache_rejects_incompatible_shapes() -> None:
 
     with pytest.raises(ValueError, match="share B, Hkv, and Dh"):
         kv_cache(key, value, (past_key, past_value))
+
+
+def test_causal_self_attention_matches_reference_formula_with_gqa_and_mask() -> None:
+    config = make_config(hidden_size=4, num_attention_heads=2, num_key_value_heads=1)
+    attention = CausalSelfAttention(config)
+    hidden_states = torch.tensor(
+        [[[1.0, 0.5, -1.0, 2.0], [0.25, -0.5, 1.5, -1.0], [2.0, 1.0, 0.0, -0.5]]],
+        dtype=torch.float32,
+    )
+    position_ids = torch.zeros(3, dtype=torch.long)
+    attention_mask = torch.zeros(1, 1, 3, 3, dtype=torch.float32)
+    attention_mask[..., 1, 0] = -10000.0
+
+    with torch.no_grad():
+        attention.qkv_proj.q_proj.weight.copy_(torch.eye(config.hidden_size))
+        attention.qkv_proj.k_proj.weight.copy_(
+            torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+        )
+        attention.qkv_proj.v_proj.weight.copy_(
+            torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+        )
+        attention.o_proj.weight.copy_(torch.eye(config.hidden_size))
+
+    attn_output, present_key_value = attention(
+        hidden_states,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        use_cache=False,
+    )
+
+    query, key, value = attention.qkv_proj(hidden_states)
+    query, key = attention.rope(query, key, position_ids)
+    key = key.repeat_interleave(config.num_attention_heads // config.num_key_value_heads, dim=1)
+    value = value.repeat_interleave(config.num_attention_heads // config.num_key_value_heads, dim=1)
+    scores = torch.matmul(query, key.transpose(-1, -2)) / (config.head_dim**0.5)
+    causal_mask = torch.arange(3)[None, :] > torch.arange(3)[:, None]
+    scores = scores.masked_fill(causal_mask[None, None, :, :], torch.finfo(scores.dtype).min)
+    scores = scores + attention_mask
+    probs = F.softmax(scores.float(), dim=-1).to(dtype=hidden_states.dtype)
+    context = torch.matmul(probs, value).transpose(1, 2).contiguous().view(1, 3, config.hidden_size)
+    expected = F.linear(context, attention.o_proj.weight)
+
+    assert present_key_value is None
+    assert attn_output.shape == hidden_states.shape
+    torch.testing.assert_close(attn_output, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_causal_self_attention_decode_cache_matches_full_forward_last_token() -> None:
+    torch.manual_seed(1234)
+    config = make_config(hidden_size=8, num_attention_heads=2, num_key_value_heads=1)
+    attention = CausalSelfAttention(config)
+    prompt_states = torch.randn(1, 3, config.hidden_size)
+    next_state = torch.randn(1, 1, config.hidden_size)
+
+    _, cache = attention(prompt_states, use_cache=True)
+    assert cache is not None
+    decode_output, next_cache = attention(next_state, past_key_value=cache, use_cache=True)
+    full_output, full_cache = attention(torch.cat((prompt_states, next_state), dim=1), use_cache=True)
+
+    assert next_cache is not None
+    assert full_cache is not None
+    assert next_cache[0].shape == full_cache[0].shape == (
+        1,
+        config.num_key_value_heads,
+        4,
+        config.head_dim,
+    )
+    assert next_cache[1].shape == next_cache[0].shape
+    torch.testing.assert_close(decode_output, full_output[:, -1:, :], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(next_cache[0], full_cache[0], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(next_cache[1], full_cache[1], rtol=1e-5, atol=1e-5)
 
 
 def test_feed_forward_matches_swiglu_reference_formula() -> None:
